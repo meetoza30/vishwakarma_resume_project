@@ -1,12 +1,11 @@
 """Shared report schemas and row mapping for CSV and formatted Excel exports."""
 
 import csv
+import re
 from datetime import datetime, timedelta, timezone
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, Side
-from openpyxl.cell.rich_text import CellRichText, TextBlock
-from openpyxl.cell.text import InlineFont
 
 
 TABULAR_REPORT_HEADERS = [
@@ -64,6 +63,7 @@ _EXCEL_SCORE_PILLARS = (
     ("Education", "education"),
 )
 REPORT_TIMEZONE = timezone(timedelta(hours=5, minutes=30), name="IST")
+_ILLEGAL_XML_CONTROL_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F]")
 
 
 def report_now():
@@ -155,37 +155,25 @@ def _score_breakdown_text(breakdown):
     return "\n".join(parts)
 
 
-def _qualification_rich_text(formatted_string):
-    """Return a CellRichText with each UG/PG/Ph.D. segment on its own line,
-    the heading part (e.g. 'UG') rendered in bold and the detail in normal weight."""
+def _excel_safe_text(value):
+    """Remove XML 1.0 control characters that cannot be stored in worksheet text."""
+    if isinstance(value, str):
+        return _ILLEGAL_XML_CONTROL_RE.sub("", value)
+    return value
+
+
+def _qualification_bulleted_text(formatted_string):
+    """Format UG, PG and Ph.D. qualification sections as plain wrapped text."""
     if not formatted_string or not isinstance(formatted_string, str):
-        return formatted_string or ""
+        return _excel_safe_text(formatted_string or "")
 
     segments = [seg.strip() for seg in formatted_string.split("|") if seg.strip()]
     if not segments:
-        return formatted_string
+        return _excel_safe_text(formatted_string)
 
-    bold_font = InlineFont(rFont="Verdana", sz=13, b=True)
-    normal_font = InlineFont(rFont="Verdana", sz=13, b=False)
-
-    blocks = []
-    for i, segment in enumerate(segments):
-        # Each segment looks like "UG: B.Tech (CSE, VIT)" — split on first colon
-        if ":" in segment:
-            heading, _, detail = segment.partition(":")
-            heading = heading.strip()
-            detail = detail.strip()
-            prefix = "\u2022 "
-            blocks.append(TextBlock(bold_font, f"{prefix}{heading}:"))
-            if detail:
-                blocks.append(TextBlock(normal_font, f" {detail}"))
-        else:
-            blocks.append(TextBlock(normal_font, f"\u2022 {segment}"))
-        # Add newline between segments (not after the last one)
-        if i < len(segments) - 1:
-            blocks.append(TextBlock(normal_font, "\n"))
-
-    return CellRichText(*blocks)
+    return _excel_safe_text("\n".join(
+        f"\u2022 {segment.lstrip('•').strip()}" for segment in segments
+    ))
 
 
 def build_tabular_report_row(result):
@@ -298,7 +286,7 @@ def build_excel_report_row(result, serial_number):
         match.get("email_id", ""),
         overall_score,
         _score_breakdown_text(breakdown),
-        _qualification_rich_text(
+        _qualification_bulleted_text(
             qualification.get("formatted_string", "") if isinstance(qualification, dict) else str(qualification or "")
         ),
         _join_list(match.get("research_areas", [])),
@@ -390,7 +378,7 @@ def write_excel_report(path, results):
     for row_number, result in enumerate(ordered_results, start=10):
         values = build_excel_report_row(result, row_number - 9)
         for column, value in enumerate(values, start=2):
-            cell = sheet.cell(row=row_number, column=column, value=value)
+            cell = sheet.cell(row=row_number, column=column, value=_excel_safe_text(value))
             cell.font = body_font
             cell.alignment = body_alignment
             cell.border = cell_border

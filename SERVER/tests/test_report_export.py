@@ -1,5 +1,7 @@
 import csv
 import sys
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 import openpyxl
@@ -186,6 +188,32 @@ def test_excel_distinguishes_applied_role_from_failed_norm_eligibility(tmp_path)
     assert sheet.cell(10, 5).value == "Associate Professor"
     assert sheet.cell(10, 17).value == "Assistant Professor"
     assert aicte_eligible_role(candidate) == "Assistant Professor"
+
+
+def test_excel_qualification_is_bulleted_plain_text_and_workbook_xml_is_valid(tmp_path):
+    candidate = _result()
+    candidate["candidate_name"] = "Candidate\x0bName"
+    candidate["qualification"]["formatted_string"] = (
+        "UG: B.Tech in Computer Science | PG: M.Tech in AI | Ph.D.: Ongoing"
+    )
+    output = tmp_path / "qualification_format.xlsx"
+
+    write_excel_report(output, [candidate])
+
+    with zipfile.ZipFile(output) as archive:
+        assert archive.testzip() is None
+        for name in archive.namelist():
+            if name.endswith(".xml"):
+                ET.fromstring(archive.read(name))
+
+    sheet = openpyxl.load_workbook(output, data_only=True).active
+    assert sheet.cell(10, 4).value == "CandidateName"  # invalid XML control stripped
+    qualification_text = sheet.cell(10, 10).value
+    assert qualification_text.splitlines() == [
+        "• UG: B.Tech in Computer Science",
+        "• PG: M.Tech in AI",
+        "• Ph.D.: Ongoing",
+    ]
 
 
 def test_aicte_role_strips_eligible_prefix_and_handles_no_eligible_role():
