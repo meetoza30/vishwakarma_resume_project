@@ -608,169 +608,165 @@ def extract_text_preserving_layout(file_path):
 
 # 2. LLM EXTRACTION VIA OPENROUTER WITH T.C.R.A.F.T. SYSTEM PROMPT
 
-def extract_big_resume_summary(resume_text):
+def _prepare_resume_text_for_llm(resume_text: str) -> tuple[str, bool]:
     """
-    Multi-stage high-capacity pre-extraction pass for Big / Long Resumes (>10,000 characters).
-    Uses provider_manager with a 128k-context large LLM (Llama 3.3 70B / Qwen 2.5 72B / Gemma)
-    to summarize all extensive sections without character truncation.
+    Prepare resume text for the LLM extraction call.
+
+    Strategy (single-pass, no extra LLM call):
+    - Up to 40,000 chars  → send as-is (all modern models handle this fine)
+    - 40,001–80,000 chars → smart-trim: keep first 30k + last 10k chars so the
+      end-of-document publication list / grants section is never dropped
+    - > 80,000 chars      → keep first 40k + last 10k with a warning
+
+    Returns (text_to_send, was_trimmed).
     """
-    print(f"Big academic resume detected ({len(resume_text)} chars). Running high-capacity pre-extraction pass...")
-    system_prompt = (
-        "You are an expert Academic Resume Pre-Processor. "
-        "Extract and summarize every key section accurately into structured text without omitting any publications, grants, patents, or qualifications."
+    length = len(resume_text)
+    DIRECT_LIMIT   = 40_000
+    TRIM_HEAD      = 30_000
+    TRIM_TAIL      = 10_000
+    LARGE_HEAD     = 40_000
+    LARGE_TAIL     = 10_000
+
+    if length <= DIRECT_LIMIT:
+        return resume_text, False
+
+    if length <= 80_000:
+        trimmed = (
+            resume_text[:TRIM_HEAD]
+            + "\n\n[... middle section trimmed for context window ...]\n\n"
+            + resume_text[-TRIM_TAIL:]
+        )
+        print(f"Long resume ({length} chars): smart-trimmed to ~{len(trimmed)} chars "
+              f"(first {TRIM_HEAD} + last {TRIM_TAIL} chars retained).")
+        return trimmed, True
+
+    trimmed = (
+        resume_text[:LARGE_HEAD]
+        + "\n\n[... middle section trimmed for context window ...]\n\n"
+        + resume_text[-LARGE_TAIL:]
     )
-
-    prompt = f"""
-    Thoroughly analyze and summarize the following extensive academic curriculum vitae.
-    Preserve ALL exact facts, counts, titles, numbers, and dates without hallucinating:
-    1. Candidate Full Name, Email, Phone Number, Links
-    2. Educational Qualifications (UG, PG, PhD degrees with exact Branch, College/University, Passing Year, Class/CGPA/Percentage obtained)
-    3. Teaching Experience (years & subjects taught) and Industrial Experience (years, company names, designations, dates)
-    4. Exact Count and details of Research Publications: SCI, Scopus, UGC Care indexed papers, conference proceedings, and post-PhD publication count
-    5. Patents (status: Filed, Published, or Granted with titles)
-    6. Sponsored Research Grants, AICTE/DST/SERB/Govt funding (Grant agency, project title, sanctioned amount in Lakhs)
-    7. Doctoral Guidance / PhD Supervision Count (awarded vs ongoing)
-    8. Administrative Leadership Roles (Dean, HOD, TPO, Controller of Examinations) & Accreditation Work (NBA SAR, NAAC SSR)
-    9. Core Technical Domains & Specializations (e.g. AI/ML, Cyber Security, Cloud, VLSI, Robotics)
-    10. Key Projects & Technical Skills
-
-    CURRICULUM VITAE TEXT:
-    {resume_text[:60000]}
-    """
-
-    try:
-        result = provider_manager.execute_with_fallback(system_prompt, prompt)
-        if result and isinstance(result, dict):
-            tokens_used = result.get("_llm_metadata", {}).get("total_tokens", 0)
-            print(f"\n==============================================")
-            print(f"Tokens consumed for Big Resume Pre-extraction: {tokens_used}")
-            print(f"==============================================\n")
-            return json.dumps(result, indent=2)
-    except Exception as e:
-        print(f"Big resume stage 1 warning: {e}")
-
-    return resume_text
+    print(f"Very large resume ({length} chars): trimmed to ~{len(trimmed)} chars "
+          f"(first {LARGE_HEAD} + last {LARGE_TAIL} chars retained).")
+    return trimmed, True
 
 
 def extract_resume_json(resume_text, model="qwen/qwen3-32b"):
     """
-    Sends the resume text to OpenRouter using T.C.R.A.F.T. prompt and returns structured JSON dictionary.
-    Supports Big Resumes via multi-stage extraction pass.
+    Sends the resume text to the LLM using the T.C.R.A.F.T. prompt and returns
+    a structured JSON dictionary.
+
+    For long resumes the text is smart-trimmed in a single pass (no extra LLM
+    call).  The original full text is always kept for the post-processing regex
+    passes (publication counting, experience reconciliation) that run locally.
     """
     OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
     current_year = datetime.date.today().year
     current_month = datetime.date.today().strftime("%B")
 
-    # Keep the original text separate from the intermediate summary. The
-    # summary is useful for organization, but it must not replace publication
-    # pages that occur after the first excerpt of a long CV.
+    # Always keep the original full text for local post-processing (publication
+    # regex counting, experience date reconciliation).  Only the text that goes
+    # to the LLM may be trimmed.
     source_resume_text = resume_text
-    if len(source_resume_text) > 10000:
-        summary_text = extract_big_resume_summary(source_resume_text)
-        if summary_text == source_resume_text:
-            resume_text = source_resume_text
-        else:
-            resume_text = (
-                summary_text
-                + "\n\nFULL ORIGINAL RESUME TEXT (AUTHORITATIVE SOURCE):\n"
-                + source_resume_text
-            )
+    llm_resume_text, was_trimmed = _prepare_resume_text_for_llm(source_resume_text)
+
+    if was_trimmed:
+        print(f"Resume text prepared for LLM: {len(llm_resume_text)} chars "
+              f"(original: {len(source_resume_text)} chars). Single-pass extraction.")
 
     start = time.perf_counter()
 
     system_prompt = f"""
-T.C.R.A.F.T. INSTRUCTION FOR ACADEMIC & FACULTY RESUME EXTRACTION
+    T.C.R.A.F.T. INSTRUCTION FOR ACADEMIC & FACULTY RESUME EXTRACTION
 
-T - TASK:
-You are a faculty-resume EXTRACTION engine. Copy structured facts from the resume into the JSON schema below.
-You are NOT an evaluator: do NOT judge AICTE eligibility, do NOT recommend a post, do NOT add up years of experience. Downstream Python code does that.
-Never infer or fabricate. If a text field is absent write "Not Mentioned"; if a numeric field is absent write 0.
+    T - TASK:
+    You are a faculty-resume EXTRACTION engine. Copy structured facts from the resume into the JSON schema below.
+    You are NOT an evaluator: do NOT judge AICTE eligibility, do NOT recommend a post, do NOT add up years of experience. Downstream Python code does that.
+    Never infer or fabricate. If a text field is absent write "Not Mentioned"; if a numeric field is absent write 0.
 
-C - CONTEXT:
-Evaluation Date: {current_month} {current_year}
+    C - CONTEXT:
+    Evaluation Date: {current_month} {current_year}
 
-R - ROLE: Faculty Resume Data Extraction Specialist.
-A - AUDIENCE: A deterministic rule engine. Its input must be exact and machine-readable.
-F - FORMAT: Output ONLY a raw valid JSON object. No markdown, no preamble.
+    R - ROLE: Faculty Resume Data Extraction Specialist.
+    A - AUDIENCE: A deterministic rule engine. Its input must be exact and machine-readable.
+    F - FORMAT: Output ONLY a raw valid JSON object. No markdown, no preamble.
 
-T - RULES:
-1. contact_number / email_id: "Not Mentioned" if absent.
-2. total_publications, total_indexed_publications, scopus_post_phd_publications, phd_guidance_count, phd_guidance_ongoing, h_index, citation_count MUST be plain integers, never text (write 2, not "2 awarded").
-3. total_publications counts all distinct publication records. total_indexed_publications counts only journal papers in SCI/SCIE/SSCI/Scopus/UGC Care/AICTE-approved journals over the WHOLE career. Exclude conference papers and book chapters. When a venue is not explicitly indexed, do not classify it as indexed.
-4. scopus_post_phd_publications = the subset published AFTER the Ph.D. was awarded. 0 if the Ph.D. is not completed.
-5. experience_entries: ONE object per position held (a promotion inside the same institute = a separate entry).
-   - start / end: "YYYY-MM" (or "YYYY" if no month is given); end = "Present" if current.
-   - type: "Teaching" (faculty roles), "Research" (research fellow / post-doc / scientist) or "Industry" (everything else).
-   - designation: exactly as written (e.g. "Associate Professor").
-   - Do NOT calculate durations or totals.
-6. class_obtained: copy as written (First Class / Distinction / 8.2 CGPA / 68%). phd.completion_year = year the Ph.D. was AWARDED, or "Ongoing" if pursuing.
-7. phd_guidance_count = Ph.D. scholars already AWARDED under this candidate. phd_guidance_ongoing = currently supervised.
-8. research_areas: 3-10 short atomic terms (1-3 words) from the Ph.D. topic, stated specialization and publication topics (e.g. "Machine Learning", "VLSI").
-9. HOD / Dean / COE / TPO / Director roles go into administrative_leadership_roles.
-RESEARCH AREA RULE:
+    T - RULES:
+    1. contact_number / email_id: "Not Mentioned" if absent.
+    2. total_publications, total_indexed_publications, scopus_post_phd_publications, phd_guidance_count, phd_guidance_ongoing, h_index, citation_count MUST be plain integers, never text (write 2, not "2 awarded").
+    3. total_publications counts all distinct publication records. total_indexed_publications counts only journal papers in SCI/SCIE/SSCI/Scopus/UGC Care/AICTE-approved journals over the WHOLE career. Exclude conference papers and book chapters. When a venue is not explicitly indexed, do not classify it as indexed.
+    4. scopus_post_phd_publications = the subset published AFTER the Ph.D. was awarded. 0 if the Ph.D. is not completed.
+    5. experience_entries: ONE object per position held (a promotion inside the same institute = a separate entry).
+    - start / end: "YYYY-MM" (or "YYYY" if no month is given); end = "Present" if current.
+    - type: "Teaching" (faculty roles), "Research" (research fellow / post-doc / scientist) or "Industry" (everything else).
+    - designation: exactly as written (e.g. "Associate Professor").
+    - Do NOT calculate durations or totals.
+    6. class_obtained: copy as written (First Class / Distinction / 8.2 CGPA / 68%). phd.completion_year = year the Ph.D. was AWARDED, or "Ongoing" if pursuing.
+    7. phd_guidance_count = Ph.D. scholars already AWARDED under this candidate. phd_guidance_ongoing = currently supervised.
+    8. research_areas: 3-10 short atomic terms (1-3 words) from the Ph.D. topic, stated specialization and publication topics (e.g. "Machine Learning", "VLSI").
+    9. HOD / Dean / COE / TPO / Director roles go into administrative_leadership_roles.
+    RESEARCH AREA RULE:
 
-Only include a research area if it is explicitly supported by:
-1. Research Interests / Research Areas section
-2. Ph.D. topic
-3. Publication title/topic
-4. Explicit specialization statement
+    Only include a research area if it is explicitly supported by:
+    1. Research Interests / Research Areas section
+    2. Ph.D. topic
+    3. Publication title/topic
+    4. Explicit specialization statement
 
-Do NOT infer "Artificial Intelligence", "Machine Learning",
-"Data Science", "Cyber Security", etc. from general technical skills,
-coursework, or broad job responsibilities.
+    Do NOT infer "Artificial Intelligence", "Machine Learning",
+    "Data Science", "Cyber Security", etc. from general technical skills,
+    coursework, or broad job responsibilities.
 
-OUTPUT SCHEMA (return strictly this JSON object):
-{{
-  "candidate_name": "Full Name or 'Not Mentioned'",
-  "contact_number": "Phone or 'Not Mentioned'",
-  "email_id": "Email or 'Not Mentioned'",
-  "qualification": {{
-    "ug":  {{"degree": "B.E. / B.Tech / B.S. / B.Sc / None", "branch": "", "university": "", "passing_year": "Year or 'Not Mentioned'", "class_obtained": ""}},
-    "pg":  {{"degree": "M.E. / M.Tech / M.S. / M.Sc / MCA / None", "branch": "", "university": "", "passing_year": "Year / Ongoing / 'Not Mentioned'", "class_obtained": ""}},
-    "phd": {{"status": "Completed / Pursuing / None", "discipline": "", "university": "", "completion_year": "Year / Ongoing / 'Not Mentioned'"}},
-    "formatted_string": "UG: ... | PG: ... | Ph.D.: ..."
-  }},
-  "total_indexed_publications": 0,
-  "total_publications": 0,
-  "scopus_post_phd_publications": 0,
-  "scopus_publication_details": "Short description of publications",
-  "publication_entries": [
-    {{"title": "", "venue": "", "type": "journal / book / conference / other", "indexed": false}}
-  ],
-  "patents": "Filed / Published / Granted details or 'Nil'",
-  "grants_funding": "Agency + amount or 'Nil'",
-  "experience_entries": [
-    {{"designation": "", "organization": "", "type": "Teaching / Research / Industry", "start": "YYYY-MM", "end": "YYYY-MM or Present"}}
-  ],
-  "declared_experience_years": {{"total_years": 0, "teaching_years": 0, "industrial_years": 0}},
-  "previous_employers": [],
-  "research_areas": [],
-  "extra_academic_fields": {{
-    "core_domain_specialization": "AI/ML, Cyber Security, VLSI, ...",
-    "h_index": 0,
-    "citation_count": 0,
-    "h_index_citations": "text as written or 'Not Mentioned'",
-    "phd_guidance_count": 0,
-    "phd_guidance_ongoing": 0,
-    "accreditation_experience": "NBA SAR / NAAC / IQAC work or 'Not Mentioned'",
-    "administrative_leadership_roles": "HOD / Dean / COE / TPO or 'Not Mentioned'",
-    "professional_memberships_upskilling": "IEEE / ACM / ISTE / NPTEL / FDPs or 'Not Mentioned'",
-    "sponsored_grants_consultancy": "DST / SERB / AICTE / industry or 'Not Mentioned'"
-  }},
-  "Skills": {{"Programming Languages": [], "Tools": [], "Technologies": []}}
-}}
-"""
+    OUTPUT SCHEMA (return strictly this JSON object):
+    {{
+    "candidate_name": "Full Name or 'Not Mentioned'",
+    "contact_number": "Phone or 'Not Mentioned'",
+    "email_id": "Email or 'Not Mentioned'",
+    "qualification": {{
+        "ug":  {{"degree": "B.E. / B.Tech / B.S. / B.Sc / None", "branch": "", "university": "", "passing_year": "Year or 'Not Mentioned'", "class_obtained": ""}},
+        "pg":  {{"degree": "M.E. / M.Tech / M.S. / M.Sc / MCA / None", "branch": "", "university": "", "passing_year": "Year / Ongoing / 'Not Mentioned'", "class_obtained": ""}},
+        "phd": {{"status": "Completed / Pursuing / None", "discipline": "", "university": "", "completion_year": "Year / Ongoing / 'Not Mentioned'"}},
+        "formatted_string": "UG: ... | PG: ... | Ph.D.: ..."
+    }},
+    "total_indexed_publications": 0,
+    "total_publications": 0,
+    "scopus_post_phd_publications": 0,
+    "scopus_publication_details": "Short description of publications",
+    "patents": "Filed / Published / Granted details or 'Nil'",
+    "grants_funding": "Agency + amount or 'Nil'",
+    "experience_entries": [
+        {{"designation": "", "organization": "", "type": "Teaching / Research / Industry", "start": "YYYY-MM", "end": "YYYY-MM or Present"}}
+    ],
+    "declared_experience_years": {{"total_years": 0, "teaching_years": 0, "industrial_years": 0}},
+    "previous_employers": [],
+    "research_areas": [],
+    "extra_academic_fields": {{
+        "core_domain_specialization": "AI/ML, Cyber Security, VLSI, ...",
+        "h_index": 0,
+        "citation_count": 0,
+        "h_index_citations": "text as written or 'Not Mentioned'",
+        "phd_guidance_count": 0,
+        "phd_guidance_ongoing": 0,
+        "accreditation_experience": "NBA SAR / NAAC / IQAC work or 'Not Mentioned'",
+        "administrative_leadership_roles": "HOD / Dean / COE / TPO or 'Not Mentioned'",
+        "professional_memberships_upskilling": "IEEE / ACM / ISTE / NPTEL / FDPs or 'Not Mentioned'",
+        "sponsored_grants_consultancy": "DST / SERB / AICTE / industry or 'Not Mentioned'"
+    }},
+    "Skills": {{"Programming Languages": [], "Tools": [], "Technologies": []}}
+    }}
+    """
 
-    user_content = f"Extract this academic resume according to T.C.R.A.F.T. instructions. Return ONLY valid JSON:\n\n{resume_text}"
+    user_content = f"Extract this academic resume according to T.C.R.A.F.T. instructions. Return ONLY valid JSON:\n\n{llm_resume_text}"
 
     parsed_json = provider_manager.execute_with_fallback(system_prompt, user_content)
-    
+
     if parsed_json and isinstance(parsed_json, dict):
         tokens_used = parsed_json.get("_llm_metadata", {}).get("total_tokens", 0)
         print(f"\n==============================================")
         print(f"Tokens consumed for Resume Extraction: {tokens_used}")
         print(f"==============================================\n")
-        
+
+    # Always normalize against the FULL original text so that the regex-based
+    # publication counter and experience reconciler see every page.
     return normalize_extracted_resume(parsed_json, source_resume_text)
 
 # 3. MAIN RUNNER

@@ -136,11 +136,16 @@ def evaluate_position(position: str, profile: Dict[str, Any]) -> Dict[str, Any]:
     pubs = to_int(profile.get("total_indexed_publications")) or to_int(profile.get("scopus_post_phd_publications"))
     guided = to_int(extras.get("phd_guidance_count"))
     phd_done = str(phd.get("status", "")).lower() == "completed"
+    phd_pursuing = str(phd.get("status", "")).lower() in ("pursuing", "ongoing")
+    # Detect ongoing Ph.D. by future completion year as well
+    _phd_yr_m = re.search(r"\d{4}", str(phd.get("completion_year") or ""))
+    phd_ongoing = phd_pursuing or (_phd_yr_m and int(_phd_yr_m.group()) > datetime.date.today().year)
+    phd_display = (phd.get("status") or "None") + (" (Ongoing)" if phd_ongoing and not phd_done else "")
     checks = []
 
     # education
     if norm["phd_required"]:
-        checks.append(_bool_check("education", "Ph.D. completed", phd_done, phd.get("status") or "None"))
+        checks.append(_bool_check("education", "Ph.D. completed", phd_done, phd_display))
     else:
         ug_text = str(ug.get("degree", "")).lower()
         pg_text = str(pg.get("degree", "")).lower()
@@ -155,12 +160,19 @@ def evaluate_position(position: str, profile: Dict[str, Any]) -> Dict[str, Any]:
         # Integrated M.Tech.  Keep the individual facts in the checklist while
         # applying the norm as an OR between valid qualification paths.
         degree_path = (has_ug and has_pg and not pg_ongoing) or (integrated and not pg_ongoing)
+        pg_display = (pg.get("degree") or "None") + (" (Ongoing)" if pg_ongoing else "")
         checks.append(_bool_check("education", "B.E./B.Tech/B.S. + M.E./M.Tech/M.S. (or Integrated M.Tech)",
-                                  degree_path, f"UG: {ug.get('degree') or 'None'} | PG: {pg.get('degree') or 'None'}"))
+                                  degree_path, f"UG: {ug.get('degree') or 'None'} | PG: {pg_display}"))
     fc = _first_class_status(qual)
+    # Progress mapping:
+    #   met       → 1.0  (explicitly confirmed first class)
+    #   unverified → 1.0  (class/CGPA not mentioned → benefit of the doubt, full marks)
+    #   not_met   → 0.3  (explicitly stated and fails threshold → reduced marks, not zero)
+    # Note: "not_met" still adds to the `failed` list and gates eligibility status,
+    # but the progress value only affects the education pillar score.
     checks.append(_check("education", "First Class in UG or PG", "First Class",
                          f"UG: {ug.get('class_obtained')} | PG: {pg.get('class_obtained')}", fc,
-                         {"met": 1.0, "not_met": 0.0, "unverified": 0.5}[fc]))
+                         {"met": 1.0, "not_met": 0.3, "unverified": 1.0}[fc]))
 
     # experience
     if norm["min_total_exp"]:

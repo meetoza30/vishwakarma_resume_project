@@ -162,17 +162,104 @@ def _excel_safe_text(value):
     return value
 
 
-def _qualification_bulleted_text(formatted_string):
-    """Format UG, PG and Ph.D. qualification sections as plain wrapped text."""
-    if not formatted_string or not isinstance(formatted_string, str):
-        return _excel_safe_text(formatted_string or "")
+def _is_degree_ongoing(year_str: str, status_str: str = "") -> bool:
+    """Return True when the degree year is in the future or status text implies it."""
+    s = str(year_str or "").lower()
+    st = str(status_str or "").lower()
+    if any(k in s or k in st for k in ("pursuing", "ongoing", "expected", "present")):
+        return True
+    m = re.search(r"\d{4}", s)
+    return bool(m and int(m.group()) > report_now().year)
 
-    segments = [seg.strip() for seg in formatted_string.split("|") if seg.strip()]
-    if not segments:
-        return _excel_safe_text(formatted_string)
 
+def _blank_field(v: str) -> bool:
+    return str(v or "").strip().lower() in ("", "none", "not mentioned", "nil", "n/a")
+
+
+def _qualification_bulleted_text(qualification) -> str:
+    """Format UG, PG and Ph.D. as bulleted plain text, appending (Ongoing) for future years.
+
+    Accepts either the full qualification dict (preferred) or a plain formatted_string
+    so it remains backward-compatible with older code paths.
+    """
+    # ── Fallback: plain string input ──────────────────────────────────────────
+    if isinstance(qualification, str):
+        raw = qualification.strip()
+        if not raw:
+            return ""
+        segments = [seg.strip() for seg in raw.split("|") if seg.strip()]
+        return _excel_safe_text("\n".join(
+            f"\u2022 {seg.lstrip('\u2022').strip()}" for seg in segments
+        ))
+
+    if not isinstance(qualification, dict):
+        return _excel_safe_text(str(qualification or ""))
+
+    ug = qualification.get("ug") or {}
+    pg = qualification.get("pg") or {}
+    phd = qualification.get("phd") or {}
+
+    lines = []
+
+    # ── UG ────────────────────────────────────────────────────────────────────
+    ug_degree = str(ug.get("degree") or "").strip()
+    if not _blank_field(ug_degree):
+        parts = [ug_degree]
+        ug_branch = str(ug.get("branch") or "").strip()
+        if not _blank_field(ug_branch):
+            parts[0] += f" ({ug_branch})"
+        ug_year = str(ug.get("passing_year") or "").strip()
+        if not _blank_field(ug_year):
+            parts.append(ug_year)
+        ug_class = str(ug.get("class_obtained") or "").strip()
+        if not _blank_field(ug_class):
+            parts.append(ug_class)
+        suffix = " (Ongoing)" if _is_degree_ongoing(ug_year) else ""
+        lines.append(f"\u2022 UG: {', '.join(parts)}{suffix}")
+
+    # ── PG ────────────────────────────────────────────────────────────────────
+    pg_degree = str(pg.get("degree") or "").strip()
+    if not _blank_field(pg_degree):
+        parts = [pg_degree]
+        pg_branch = str(pg.get("branch") or "").strip()
+        if not _blank_field(pg_branch):
+            parts[0] += f" ({pg_branch})"
+        pg_year = str(pg.get("passing_year") or "").strip()
+        if not _blank_field(pg_year):
+            parts.append(pg_year)
+        pg_class = str(pg.get("class_obtained") or "").strip()
+        if not _blank_field(pg_class):
+            parts.append(pg_class)
+        suffix = " (Ongoing)" if _is_degree_ongoing(pg_year, pg.get("status", "")) else ""
+        lines.append(f"\u2022 PG: {', '.join(parts)}{suffix}")
+
+    # ── Ph.D. ─────────────────────────────────────────────────────────────────
+    phd_status = str(phd.get("status") or "").strip()
+    if not _blank_field(phd_status):
+        sub = []
+        phd_disc = str(phd.get("discipline") or "").strip()
+        if not _blank_field(phd_disc):
+            sub.append(phd_disc)
+        phd_univ = str(phd.get("university") or "").strip()
+        if not _blank_field(phd_univ):
+            sub.append(phd_univ)
+        detail = phd_status + (f" ({', '.join(sub)})" if sub else "")
+        phd_year = str(phd.get("completion_year") or "").strip()
+        if not _blank_field(phd_year):
+            detail += f", {phd_year}"
+        suffix = " (Ongoing)" if _is_degree_ongoing(phd_year, phd_status) else ""
+        lines.append(f"\u2022 Ph.D.: {detail}{suffix}")
+
+    if lines:
+        return _excel_safe_text("\n".join(lines))
+
+    # ── Last resort: formatted_string ─────────────────────────────────────────
+    raw = str(qualification.get("formatted_string") or "").strip()
+    if not raw:
+        return ""
+    segments = [seg.strip() for seg in raw.split("|") if seg.strip()]
     return _excel_safe_text("\n".join(
-        f"\u2022 {segment.lstrip('•').strip()}" for segment in segments
+        f"\u2022 {seg.lstrip('\u2022').strip()}" for seg in segments
     ))
 
 
@@ -286,9 +373,7 @@ def build_excel_report_row(result, serial_number):
         match.get("email_id", ""),
         overall_score,
         _score_breakdown_text(breakdown),
-        _qualification_bulleted_text(
-            qualification.get("formatted_string", "") if isinstance(qualification, dict) else str(qualification or "")
-        ),
+        _qualification_bulleted_text(qualification),
         _join_list(match.get("research_areas", [])),
         scopus_count,
         match.get("patents", ""),
