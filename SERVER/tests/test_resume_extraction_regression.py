@@ -17,6 +17,7 @@ from services.resume_extraction import (  # noqa: E402
     _declared_experience,
     _explicit_indexed_publication_count,
     _publication_entries_from_text,
+    build_long_resume_evidence_pack,
     extract_text_preserving_layout,
     normalize_extracted_resume,
     reconcile_publication_counts,
@@ -84,7 +85,7 @@ def test_normalizer_replaces_provider_publication_under_count():
     )
     assert result["total_publications"] == 4
     assert result["total_indexed_publications"] == 3
-    assert len(result["publication_entries"]) == 4
+    assert "publication_entries" not in result
 
 
 def test_provider_entries_are_aggregated_when_text_has_no_publication_heading():
@@ -105,6 +106,7 @@ def test_provider_entries_are_aggregated_when_text_has_no_publication_heading():
     )
     assert result["total_publications"] == 5
     assert result["total_indexed_publications"] == 4
+    assert "publication_entries" not in result
 
 
 def test_large_cv_explicit_scopus_count_overrides_collapsed_entry_array():
@@ -113,6 +115,10 @@ def test_large_cv_explicit_scopus_count_overrides_collapsed_entry_array():
     large_cv = Path(r"C:\Resumes\3. Professor - Academic\1 AnupkumarBongale_CV_15pg.pdf")
     large_text = extract_text_preserving_layout(str(large_cv))
     assert _explicit_indexed_publication_count(large_text) == 76
+    evidence_pack = build_long_resume_evidence_pack(large_text)
+    assert len(evidence_pack) < len(large_text)
+    assert "LOCAL PUBLICATION COUNTS" in evidence_pack
+    assert "explicitly declared indexed-publication count: 76" in evidence_pack
 
     result = reconcile_publication_counts(
         {
@@ -133,19 +139,15 @@ def test_large_resume_pipeline_keeps_original_text_for_final_normalization(monke
 
     source = (
         _text("nlp")
-        + ("\nAdditional CV text for large-resume routing." * 500)
+        + ("\nAdditional CV text for large-resume routing." * 800)
         + "\nNumber of publications indexed in Scopus: 76\n"
     )
     calls = []
-    provider_outputs = [
-        {"summary": "intermediate summary"},
-        {
-            **_empty_provider_result(),
-            "scopus_post_phd_publications": 75,
-            "total_indexed_publications": 1,
-            "publication_entries": [{"title": "collapsed", "indexed": True}],
-        },
-    ]
+    provider_outputs = [{
+        **_empty_provider_result(),
+        "scopus_post_phd_publications": 75,
+        "total_indexed_publications": 1,
+    }]
 
     def fake_provider(system_prompt, user_content):
         calls.append(user_content)
@@ -158,9 +160,11 @@ def test_large_resume_pipeline_keeps_original_text_for_final_normalization(monke
     )
     result = resume_extraction.extract_resume_json(source)
 
-    assert len(calls) == 2
-    assert "FULL ORIGINAL RESUME TEXT (AUTHORITATIVE SOURCE)" in calls[1]
+    assert len(calls) == 1
+    assert "RESUME EVIDENCE PACK" in calls[0]
     assert result["total_indexed_publications"] == 76
+    assert result["_llm_metadata"]["input_strategy"] == "evidence_pack"
+    assert result["_llm_metadata"]["source_characters"] > result["_llm_metadata"]["llm_input_characters"]
 
 
 def test_production_llm_service_reconciles_publication_entries(monkeypatch):
@@ -186,6 +190,35 @@ def test_production_llm_service_reconciles_publication_entries(monkeypatch):
     )
     assert result["total_publications"] == 5
     assert result["total_indexed_publications"] == 4
+    assert "publication_entries" not in result
+
+
+def test_production_llm_service_uses_the_same_long_resume_evidence_pack(monkeypatch):
+    import services.llm_service as llm_service
+
+    source = (
+        "Education\nUG: B.Tech\nPG: M.Tech\n"
+        "Experience\nAssistant Professor, Example College, 2018 - Present\n"
+        "Publications\n• 2024 Indexed journal paper\n"
+        + ("Long publication narrative.\n" * 1_200)
+    )
+    received_inputs = []
+
+    def fake_call(model, prompt, resume_text):
+        received_inputs.append(resume_text)
+        return _empty_provider_result()
+
+    monkeypatch.setattr(llm_service, "call_openrouter_api", fake_call)
+    monkeypatch.setattr(llm_service.settings, "PRIMARY_LLM_MODEL", "test-model")
+    monkeypatch.setattr(llm_service.settings, "FALLBACK_LLM_MODELS", [])
+    monkeypatch.setattr(llm_service.settings, "LLM_MAX_RETRIES", 1)
+
+    result = llm_service.extract_resume_with_resilient_llm(source)
+
+    assert len(received_inputs) == 1
+    assert "RESUME EVIDENCE PACK" in received_inputs[0]
+    assert result["_llm_metadata"]["input_strategy"] == "evidence_pack"
+    assert result["_llm_metadata"]["llm_input_characters"] < len(source)
 
 
 def test_explicit_industry_claim_is_not_lost_to_incomplete_dates():
@@ -217,4 +250,33 @@ def test_normalizer_keeps_indexed_count_distinct_from_total_count():
     result = normalize_extracted_resume(_empty_provider_result(), _text("shlok"))
     assert result["total_publications"] == 2
     assert result["total_indexed_publications"] == 1
-    assert {entry["type"] for entry in result["publication_entries"]} == {"book", "journal"}
+    assert "publication_entries" not in result
+
+
+def test_long_resume_evidence_pack_keeps_scoring_critical_sections_and_caps_input():
+    source = """
+[PAGE 1]
+Dr. Example Candidate
+Education
+UG: B.Tech in Computer Science, First Class
+PG: M.Tech in Artificial Intelligence, First Class
+Ph.D.: Completed in Computer Science, 2020
+Experience
+Associate Professor, Example Institute, Aug 2021 - Present
+Assistant Professor, Earlier Institute, Jun 2014 - Jul 2021
+Research Interests
+Natural Language Processing
+Publications
+• 2024. Indexed journal publication about NLP.
+• 2023. Indexed journal publication about language models.
+Number of publications indexed in Scopus: 76
+""" + ("Additional publication narrative that must not displace qualifications.\n" * 900)
+
+    pack = build_long_resume_evidence_pack(source)
+
+    assert len(source) > 24_000
+    assert len(pack) <= 26_000
+    assert "UG: B.Tech in Computer Science" in pack
+    assert "Associate Professor, Example Institute" in pack
+    assert "LOCAL PUBLICATION COUNTS" in pack
+    assert "explicitly declared indexed-publication count: 76" in pack

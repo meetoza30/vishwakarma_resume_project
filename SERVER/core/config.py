@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     FALLBACK_LLM_MODELS: List[str] = ["qwen/qwen3-32b", "meta-llama/llama-3.3-70b-instruct"]
     LLM_TIMEOUT_SECONDS: int = 90
     LLM_MAX_RETRIES: int = 3
+    # Faculty resumes should produce compact structured JSON, not a recreated CV.
+    # This protects latency and cost without truncating the source evidence sent
+    # by the long-resume evidence-pack pipeline.
+    LLM_MAX_OUTPUT_TOKENS: int = 3000
 
     # OCR Settings
     TESSERACT_CMD: str = os.getenv("TESSERACT_CMD", "tesseract")

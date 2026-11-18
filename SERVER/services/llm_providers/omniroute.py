@@ -41,7 +41,8 @@ class OmniRouteProvider(LLMProvider):
                         {"role": "system", "content": prompt},
                         {"role": "user", "content": user_content}
                     ],
-                    "temperature": 0.1
+                    "temperature": 0.1,
+                    "max_tokens": settings.LLM_MAX_OUTPUT_TOKENS,
                 }),
                 timeout=settings.LLM_TIMEOUT_SECONDS
             )

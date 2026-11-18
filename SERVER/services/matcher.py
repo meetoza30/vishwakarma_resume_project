@@ -1,6 +1,5 @@
 import re
 from dotenv import load_dotenv
-from services.llm_providers.provider_manager import provider_manager
 from services.aicte_engine import (evaluate_aicte_eligibility, normalize_positions,
                                    POSITION_NORMS, to_int, profile_experience)
 
@@ -415,32 +414,40 @@ def _score_to_color(score: int) -> str:
 
 
 def _generate_summary(resume, jd, category, overall_score, breakdown, aicte_result) -> str:
+    """Create a factual report summary without a second LLM request.
+
+    Every source fact has already been extracted and every score has already
+    been calculated deterministically.  Calling an LLM again only adds latency,
+    cost, and a chance to phrase a qualification gap inaccurately.
+    """
     name = resume.get("candidate_name") or "The candidate"
     title = jd.get("job_title", "this role")
     target = aicte_result.get("target_position") or "Not specified in JD"
     tr = aicte_result.get("target_result")
-    norm_line = "n/a" if not tr else (f"MEETS AICTE norms for {target}" if tr["eligible"]
-                                      else f"DOES NOT MEET AICTE norms for {target} ({tr['reason']})")
-    pillar_lines = "\n".join(f"- {k}: {v['score']}/100 ({v['detail']})"
-                             for k, v in breakdown.items() if isinstance(v, dict) and "weight_pct" in v)
-    prompt = f"""
-Candidate: {name} | Category: {category} | Target role: {title} | Position norms: {norm_line}
-{pillar_lines}
-- Overall Weighted Score: {overall_score}/100
+    if tr:
+        norm_line = (
+            f"Meets AICTE norms for {target}."
+            if tr.get("eligible")
+            else f"Does not meet AICTE norms for {target}: {tr.get('reason') or 'mandatory criteria require review'}."
+        )
+    else:
+        norm_line = "AICTE norm status was not evaluated."
 
-Write a concise 2-3 sentence recruiter summary starting with '{name}'. State clearly whether the AICTE norms for the position are met
-(and the main gap if not), then the key research / leadership strengths. Do not invent facts.
-Respond ONLY with JSON: {{"summary": "<text>"}}
-"""
-    try:
-        res = provider_manager.execute_with_fallback(
-            "You are a Senior Faculty Recruitment Specialist. Return valid JSON only.", prompt)
-        if isinstance(res, dict) and res.get("summary"):
-            return str(res["summary"]).strip()
-    except Exception as e:
-        print(f"LLM Summary warning: {e}")
-    return (f"{name} is a {category} candidate scoring {overall_score}/100 for {title}. "
-            f"Norm check: {norm_line}.")
+    pillars = [
+        (key, value) for key, value in (breakdown or {}).items()
+        if isinstance(value, dict) and isinstance(value.get("score"), (int, float))
+    ]
+    strengths = sorted(pillars, key=lambda item: item[1]["score"], reverse=True)[:2]
+    if strengths:
+        strength_text = ", ".join(
+            f"{item[1].get('label', item[0].replace('_', ' ')).title()} ({item[1]['score']}/100)"
+            for item in strengths
+        )
+        return (
+            f"{name} is a {category} candidate scoring {overall_score}/100 for {title}. "
+            f"{norm_line} Strongest evaluated areas: {strength_text}."
+        )
+    return f"{name} is a {category} candidate scoring {overall_score}/100 for {title}. {norm_line}"
 
 
 def match_resume_to_jd(resume: dict, jd: dict = None, target_role: str = None) -> dict:

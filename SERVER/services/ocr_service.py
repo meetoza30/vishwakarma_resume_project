@@ -39,11 +39,13 @@ def extract_pdf_with_ocr_fallback(file_path: str) -> str:
                     print(f"Page {i+1} has low text density ({len(clean_chars)} chars). Triggering OCR...")
                     ocr_result = perform_ocr_on_pdf_page(page)
                     if ocr_result:
-                        extracted_text += f"\n--- Page {i+1} (OCR) ---\n" + ocr_result + "\n"
+                        extracted_text += f"\n[PAGE {i + 1} | OCR]\n" + ocr_result + "\n"
                     else:
-                        extracted_text += page_text + "\n"
+                        extracted_text += f"\n[PAGE {i + 1}]\n" + page_text + "\n"
                 else:
-                    extracted_text += page_text + "\n"
+                    # Retain page boundaries so long-resume compaction can
+                    # choose complete sections without losing their context.
+                    extracted_text += f"\n[PAGE {i + 1}]\n" + page_text + "\n"
     except Exception as e:
         print(f"PDF extraction error: {e}")
         raise e

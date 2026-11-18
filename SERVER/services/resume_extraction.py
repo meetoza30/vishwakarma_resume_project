@@ -251,12 +251,12 @@ def _explicit_indexed_publication_count(text):
 def reconcile_publication_counts(parsed_json, resume_text=""):
     """Make publication totals agree with per-publication entries.
 
-    The application has two extraction paths. One can identify publications
-    directly from the source text; the other may receive a provider-generated
-    ``publication_entries`` array without a recognizable publication heading.
-    In either case, the aggregate fields used by AICTE and matching must be
-    calculated from the entries rather than trusted from an LLM-provided
-    default of zero.
+    The local parser is the primary source for a recognised publication section.
+    A legacy provider-supplied ``publication_entries`` array is accepted only
+    for backward compatibility.  Detailed entries are deliberately discarded
+    from the final candidate JSON: AICTE scoring needs accurate aggregate
+    counts, while retaining an unbounded citation list increases LLM output
+    tokens without improving the score.
     """
     if not isinstance(parsed_json, dict):
         raise ValueError("Resume extraction provider did not return an object")
@@ -273,7 +273,6 @@ def reconcile_publication_counts(parsed_json, resume_text=""):
             normalized = dict(entry)
             normalized["indexed"] = _coerce_publication_indexed(normalized.get("indexed"))
             normalized_entries.append(normalized)
-        parsed_json["publication_entries"] = normalized_entries
         parsed_json["total_publications"] = len(normalized_entries)
         parsed_json["total_indexed_publications"] = sum(
             1 for entry in normalized_entries if entry["indexed"]
@@ -299,6 +298,9 @@ def reconcile_publication_counts(parsed_json, resume_text=""):
         to_int(parsed_json.get("total_publications")),
         explicit_indexed,
     )
+    # Publication entries can be hundreds of records long. They are local
+    # reconciliation evidence, not report JSON, so never retain them here.
+    parsed_json.pop("publication_entries", None)
     return parsed_json
 
 
@@ -576,7 +578,7 @@ def _extract_page_text(page):
 
 # 1. TEXT EXTRACTION
 
-def extract_text_preserving_layout(file_path):
+def extract_text_preserving_layout(file_path, include_page_markers=False):
     """Extracts text from PDF or DOCX with auto multi-column support."""
     full_text = ""
     if file_path.lower().endswith('.docx') or file_path.lower().endswith('.doc'):
@@ -597,57 +599,171 @@ def extract_text_preserving_layout(file_path):
     else:
         try:
             with pdfplumber.open(file_path) as pdf:
-                for page in pdf.pages:
+                for page_number, page in enumerate(pdf.pages, start=1):
                     page_text = _extract_page_text(page)
                     if page_text:
+                        if include_page_markers:
+                            full_text += f"\n[PAGE {page_number}]\n"
                         full_text += page_text + "\n"
         except Exception as e:
             print(f"Error reading PDF: {e}")
             return ""
     return _fix_mojibake(full_text)
 
-# 2. LLM EXTRACTION VIA OPENROUTER WITH T.C.R.A.F.T. SYSTEM PROMPT
+# 2. LONG-RESUME EVIDENCE PACKING + LLM EXTRACTION
+
+_PAGE_MARKER_RE = re.compile(r"^\s*(?:\[PAGE\s+\d+(?:\s*\|\s*OCR)?\]|---\s*PAGE\s+\d+.*---)\s*$", re.I)
+_EVIDENCE_SECTION_PATTERNS = (
+    ("identity", re.compile(r"^(?:personal details?|contact(?: details?)?|profile|curriculum vitae|resume)\b", re.I)),
+    ("education", re.compile(r"^(?:education(?:al)?|academic(?: qualifications?| background)?|qualifications?)\b", re.I)),
+    ("experience", re.compile(r"^(?:work |professional |teaching |academic |industrial |research )?(?:experience|employment|career history|work history)\b", re.I)),
+    ("publications", re.compile(r"^(?:(?:research|selected|list of) )?(?:publications?|research papers?|journal papers?)\b", re.I)),
+    ("research", re.compile(r"^(?:research (?:interests?|areas?|profile|projects?)|areas of interest|speciali[sz]ation)\b", re.I)),
+    ("patents_grants", re.compile(r"^(?:patents?|grants?(?: and funding)?|funded projects?|consultancy|sponsored research)\b", re.I)),
+    ("supervision", re.compile(r"^(?:ph\.?d\.? (?:guidance|supervision|scholars?)|research supervision)\b", re.I)),
+    ("leadership", re.compile(r"^(?:administrative|leadership|academic service|positions? of responsibility)\b", re.I)),
+    ("accreditation", re.compile(r"^(?:accreditation|nba|naac|iqac)\b", re.I)),
+    ("professional", re.compile(r"^(?:professional memberships?|memberships?|certifications?|faculty development|fdps?|continuous? up[- ]skilling)\b", re.I)),
+    ("skills", re.compile(r"^(?:technical )?skills?\b", re.I)),
+)
+
+
+def _section_name_for_heading(line: str):
+    """Return a known section name only for short, heading-like lines."""
+    candidate = re.sub(r"\s+", " ", str(line or "")).strip(" :-–—\t")
+    if not candidate or len(candidate) > 100 or candidate.endswith("."):
+        return None
+    for section_name, pattern in _EVIDENCE_SECTION_PATTERNS:
+        if pattern.match(candidate):
+            return section_name
+    return None
+
+
+def _split_resume_sections(resume_text: str):
+    """Segment a resume locally; no LLM tokens are spent locating sections."""
+    sections = {"preamble": []}
+    current = "preamble"
+    for raw_line in str(resume_text or "").splitlines():
+        line = raw_line.rstrip()
+        if _PAGE_MARKER_RE.match(line):
+            sections.setdefault(current, []).append(line)
+            continue
+        heading = _section_name_for_heading(line)
+        if heading:
+            current = heading
+            sections.setdefault(current, []).append(line)
+        else:
+            sections.setdefault(current, []).append(line)
+    return {key: "\n".join(lines).strip() for key, lines in sections.items() if any(line.strip() for line in lines)}
+
+
+def _compact_evidence(text: str, limit: int):
+    """Keep both ends of an oversized section so recent and older roles survive."""
+    text = str(text or "").strip()
+    if len(text) <= limit:
+        return text
+    head = round(limit * 0.72)
+    tail = limit - head
+    return (
+        text[:head].rstrip()
+        + "\n[... remaining records retained locally for deterministic reconciliation ...]\n"
+        + text[-tail:].lstrip()
+    )
+
+
+def _publication_evidence_digest(resume_text: str, publication_section: str):
+    """Create a compact factual digest; full publication text stays local."""
+    entries = _publication_entries_from_text(resume_text) or []
+    indexed = sum(1 for entry in entries if entry.get("indexed"))
+    explicit_indexed = _explicit_indexed_publication_count(resume_text)
+    sample_records = []
+    for entry in entries:
+        record = re.sub(r"\s+", " ", str(entry.get("title") or "")).strip()
+        # Publication identifiers and venue fields are not needed in the output
+        # schema. Keep only a short text excerpt for research-area extraction.
+        record = re.sub(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+", "[identifier omitted]", record, flags=re.I)
+        years = re.findall(r"\b(?:19|20)\d{2}\b", record)
+        year = years[-1] if years else "year not stated"
+        if record:
+            sample_records.append(f"- {year}; indexed={bool(entry.get('indexed'))}; {record[:180]}")
+
+    digest = [
+        "LOCAL PUBLICATION COUNTS (computed from the complete resume; use these counts unless a clearer explicit claim conflicts):",
+        f"- publication records detected: {len(entries)}",
+        f"- indexed journal records detected: {indexed}",
+        f"- explicitly declared indexed-publication count: {explicit_indexed or 'not stated'}",
+    ]
+    if sample_records:
+        digest.append("PUBLICATION RECORD DIGEST (for research-area and post-Ph.D. interpretation only):")
+        digest.extend(sample_records)
+    elif publication_section:
+        digest.append("PUBLICATION SECTION EXCERPT:")
+        digest.append(_compact_evidence(publication_section, 2200))
+    return "\n".join(digest)
+
+
+def build_long_resume_evidence_pack(resume_text: str, max_chars: int = 26_000) -> str:
+    """Build a section-aware, accuracy-first input for long-resume extraction.
+
+    Education and employment evidence are retained before narrative or skills
+    text. Publication totals are calculated locally from the entire source, so
+    an unusually long citation list cannot crowd out AICTE-critical facts.
+    """
+    sections = _split_resume_sections(resume_text)
+    publication_section = sections.get("publications", "")
+    section_order = (
+        ("Resume opening / identity", "preamble", 3000),
+        ("Identity and profile", "identity", 2500),
+        ("Education and qualifications", "education", 5000),
+        ("Employment and experience", "experience", 11_000),
+        ("Research interests and projects", "research", 3000),
+        ("Patents, grants and consultancy", "patents_grants", 3500),
+        ("Ph.D. supervision", "supervision", 2500),
+        ("Administrative and leadership roles", "leadership", 2500),
+        ("Accreditation and quality assurance", "accreditation", 2000),
+        ("Professional development", "professional", 2500),
+        ("Technical skills", "skills", 2000),
+    )
+    pack_parts = [
+        "RESUME EVIDENCE PACK — created locally from the complete resume.",
+        "Section text below is verbatim or locally compacted. Do not infer facts absent from it.",
+    ]
+    remaining = max_chars - sum(len(part) + 2 for part in pack_parts)
+
+    for label, key, section_limit in section_order:
+        section_text = sections.get(key, "")
+        if not section_text or remaining <= 0:
+            continue
+        block = f"[{label}]\n{_compact_evidence(section_text, section_limit)}"
+        if len(block) > remaining:
+            block = f"[{label}]\n{_compact_evidence(section_text, max(500, remaining - len(label) - 4))}"
+        pack_parts.append(block)
+        remaining -= len(block) + 2
+
+    publication_block = _publication_evidence_digest(resume_text, publication_section)
+    if remaining > 600:
+        block = f"[Publication evidence]\n{_compact_evidence(publication_block, min(7000, remaining - 24))}"
+        pack_parts.append(block)
+
+    # If no recognised heading exists, preserve a balanced compact version of
+    # the original rather than returning an empty or misleading evidence pack.
+    if len(pack_parts) == 2:
+        pack_parts.append("[Resume text]\n" + _compact_evidence(resume_text, max_chars - 250))
+    return "\n\n".join(pack_parts)[:max_chars]
+
 
 def _prepare_resume_text_for_llm(resume_text: str) -> tuple[str, bool]:
-    """
-    Prepare resume text for the LLM extraction call.
-
-    Strategy (single-pass, no extra LLM call):
-    - Up to 40,000 chars  → send as-is (all modern models handle this fine)
-    - 40,001–80,000 chars → smart-trim: keep first 30k + last 10k chars so the
-      end-of-document publication list / grants section is never dropped
-    - > 80,000 chars      → keep first 40k + last 10k with a warning
-
-    Returns (text_to_send, was_trimmed).
-    """
-    length = len(resume_text)
-    DIRECT_LIMIT   = 40_000
-    TRIM_HEAD      = 30_000
-    TRIM_TAIL      = 10_000
-    LARGE_HEAD     = 40_000
-    LARGE_TAIL     = 10_000
-
-    if length <= DIRECT_LIMIT:
+    """Use full text for normal resumes and a local evidence pack for long ones."""
+    direct_limit = 24_000
+    if len(resume_text) <= direct_limit:
         return resume_text, False
 
-    if length <= 80_000:
-        trimmed = (
-            resume_text[:TRIM_HEAD]
-            + "\n\n[... middle section trimmed for context window ...]\n\n"
-            + resume_text[-TRIM_TAIL:]
-        )
-        print(f"Long resume ({length} chars): smart-trimmed to ~{len(trimmed)} chars "
-              f"(first {TRIM_HEAD} + last {TRIM_TAIL} chars retained).")
-        return trimmed, True
-
-    trimmed = (
-        resume_text[:LARGE_HEAD]
-        + "\n\n[... middle section trimmed for context window ...]\n\n"
-        + resume_text[-LARGE_TAIL:]
+    evidence_pack = build_long_resume_evidence_pack(resume_text)
+    print(
+        f"Long resume ({len(resume_text)} chars): evidence-packed to "
+        f"{len(evidence_pack)} chars without an extra LLM summarization call."
     )
-    print(f"Very large resume ({length} chars): trimmed to ~{len(trimmed)} chars "
-          f"(first {LARGE_HEAD} + last {LARGE_TAIL} chars retained).")
-    return trimmed, True
+    return evidence_pack, True
 
 
 def extract_resume_json(resume_text, model="qwen/qwen3-32b"):
@@ -693,7 +809,7 @@ def extract_resume_json(resume_text, model="qwen/qwen3-32b"):
     T - RULES:
     1. contact_number / email_id: "Not Mentioned" if absent.
     2. total_publications, total_indexed_publications, scopus_post_phd_publications, phd_guidance_count, phd_guidance_ongoing, h_index, citation_count MUST be plain integers, never text (write 2, not "2 awarded").
-    3. total_publications counts all distinct publication records. total_indexed_publications counts only journal papers in SCI/SCIE/SSCI/Scopus/UGC Care/AICTE-approved journals over the WHOLE career. Exclude conference papers and book chapters. When a venue is not explicitly indexed, do not classify it as indexed.
+    3. total_publications and total_indexed_publications may have LOCAL PUBLICATION COUNTS in the evidence pack. Copy those computed counts unless an explicit count in the resume is clearer. Do not output publication-by-publication records, DOI values, or journal-title fields.
     4. scopus_post_phd_publications = the subset published AFTER the Ph.D. was awarded. 0 if the Ph.D. is not completed.
     5. experience_entries: ONE object per position held (a promotion inside the same institute = a separate entry).
     - start / end: "YYYY-MM" (or "YYYY" if no month is given); end = "Present" if current.
@@ -755,11 +871,21 @@ def extract_resume_json(resume_text, model="qwen/qwen3-32b"):
     }}
     """
 
-    user_content = f"Extract this academic resume according to T.C.R.A.F.T. instructions. Return ONLY valid JSON:\n\n{llm_resume_text}"
+    user_content = (
+        "Extract this academic resume according to T.C.R.A.F.T. instructions. "
+        "Return ONLY valid JSON. If the input is a RESUME EVIDENCE PACK, it was "
+        "selected locally from the full resume; do not treat omitted narrative as "
+        "evidence that a fact is absent.\n\n"
+        f"{llm_resume_text}"
+    )
 
     parsed_json = provider_manager.execute_with_fallback(system_prompt, user_content)
 
     if parsed_json and isinstance(parsed_json, dict):
+        metadata = parsed_json.setdefault("_llm_metadata", {})
+        metadata["source_characters"] = len(source_resume_text)
+        metadata["llm_input_characters"] = len(llm_resume_text)
+        metadata["input_strategy"] = "evidence_pack" if was_trimmed else "full_resume"
         tokens_used = parsed_json.get("_llm_metadata", {}).get("total_tokens", 0)
         print(f"\n==============================================")
         print(f"Tokens consumed for Resume Extraction: {tokens_used}")
