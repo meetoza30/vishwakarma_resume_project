@@ -99,16 +99,27 @@ def _declared_experience(text):
 
 
 _PUBLICATION_HEADINGS = re.compile(
-    r"^\s*(?:(?:research|selected)\s+)?publications?\s*$",
+    r"^\s*(?:(?:research|selected|list of)\s+)?publications?\s*(?:[=:].*)?$",
     re.IGNORECASE,
 )
 _SECTION_HEADINGS = re.compile(
-    r"^\s*(?:education|academics?|experience|professional experience|"
+    r"^\s*(?:education|academics?|experience|professional experience|teaching\s*&\s*leadership\s+experience|"
+    r"research\s*&\s*publications?|"
     r"teaching|research projects?|certifications?|skills?|patents?|"
     r"projects?|awards?|references?|additional information|positions? of responsibility|"
     r"sponsored research.*|consultancy.*|professional memberships.*|memberships.*|"
     r"continuous? up[- ]skilling.*|research supervision.*|academic service.*|"
     r"research leadership.*|research projects?.*|technical skills.*|languages?|achievements?)\s*$",
+    re.IGNORECASE,
+)
+
+_PUBLICATION_BOUNDARY_HEADINGS = re.compile(
+    r"^\s*(?:patents?(?:\s+published)?|books?\s+(?:authored|list)|textbooks?\s+(?:authored|list)|"
+    r"edited books?|grants?(?:\s+and\s+funding)?|consultancy|teaching\s*&\s*leadership\s+experience|"
+    r"education(?:al)?|professional memberships?|personal information|declaration|"
+    r"teaching\s*(?:&|and)\s*research interests?|technical projects?|professional experience|"
+    r"academic service(?:\s*&\s*achievements)?|fdp(?:/\s*events?\s*organized)?|"
+    r"events?\s*organized|workshops?|training|under review)\b",
     re.IGNORECASE,
 )
 
@@ -127,7 +138,10 @@ def _publication_entries_from_text(text):
 
     section = []
     for line in lines[start:]:
-        if _SECTION_HEADINGS.match(line) and not re.search(r"publication", line, re.IGNORECASE):
+        if (
+            (_SECTION_HEADINGS.match(line) and not re.search(r"publication", line, re.IGNORECASE))
+            or _PUBLICATION_BOUNDARY_HEADINGS.match(line)
+        ):
             break
         if line:
             section.append(line)
@@ -137,6 +151,18 @@ def _publication_entries_from_text(text):
     current_kind = ""
     for line in section:
         lower = line.lower().strip(" .:")
+        if re.fullmatch(r"(?:international\s+)?journal(?:\s+(?:papers?|publications?))?\s*\(\s*\d+\s*\)", lower):
+            if current:
+                blocks.append((current_kind or "other", " ".join(current)))
+                current = []
+            current_kind = "journal"
+            continue
+        if re.fullmatch(r"conference\s+(?:papers?|publications?)\s*\(\s*\d+\s*\)", lower):
+            if current:
+                blocks.append((current_kind or "other", " ".join(current)))
+                current = []
+            current_kind = "conference"
+            continue
         if lower in {"book publication", "book publications"}:
             # A heading can follow the previous block (for example a book
             # publication list followed by a journal publication list). Flush
@@ -154,7 +180,7 @@ def _publication_entries_from_text(text):
             continue
 
         starts_entry = bool(
-            re.match(r"^(?:[•●▪*-]\s+|(?:19|20)\d{2}\s*[|:,-])", line)
+            re.match(r"^(?:[•●▪*-]\s+|\d{1,3}[.)]\s+|(?:19|20)\d{2}\s*[|:,-])", line)
             or (re.search(r"\b\d{1,2}/\d{1,2}/\d{4}\b", line) and len(line) > 25)
         )
         # Ignore explanatory prose before the first publication record. It is
@@ -208,11 +234,22 @@ def _publication_entries_from_text(text):
         "ieee access", "knowledge-based systems", "information processing & management",
     )
     excluded_cues = ("book", "conference", "proceedings", "symposium", "autoui")
+    # When a list explicitly annotates its records with Scopus/SCI/etc., do
+    # not assume that every other item under a "Journal" heading is indexed.
+    # This keeps mixed lists (journals, book chapters, and conference papers)
+    # conservative while preserving the legacy treatment of unannotated
+    # journal-only lists.
+    strict_indexing = any(
+        any(cue in block.lower() for cue in ("scopus", "scie", "ugc", "aicte"))
+        for _, block in blocks
+    )
     entries = []
     for kind, block in blocks:
         lower = block.lower()
-        is_indexed = kind == "journal" or any(cue in lower for cue in indexed_cues)
-        if any(cue in lower for cue in excluded_cues) and not any(cue in lower for cue in ("scie", "scopus", "ugc", "aicte")):
+        is_indexed = any(cue in lower for cue in indexed_cues) if strict_indexing else (
+            kind == "journal" or any(cue in lower for cue in indexed_cues)
+        )
+        if kind in {"conference", "book"} or any(cue in lower for cue in excluded_cues):
             is_indexed = False
         entries.append({
             "title": re.sub(r"^[•●▪*-]\s*", "", block).strip(),
@@ -221,6 +258,58 @@ def _publication_entries_from_text(text):
             "indexed": bool(is_indexed),
         })
     return entries
+
+
+def _numbered_publication_summary(text):
+    """Count explicitly indexed journal records in a labelled numbered list.
+
+    This is intentionally narrower than the general publication parser.  It
+    applies only when a CV labels sections such as ``International Journal
+    (21)`` and ``Conference Papers (12)``.  Those labels let us exclude
+    Scopus-indexed conference proceedings from the AICTE journal count.
+    """
+    lines = [re.sub(r"\s+", " ", line).strip() for line in str(text or "").splitlines()]
+    start = next((i + 1 for i, line in enumerate(lines) if _PUBLICATION_HEADINGS.match(line)), None)
+    if start is None:
+        return None
+
+    records, current, kind = [], [], None
+    saw_labelled_category = False
+    for line in lines[start:]:
+        lower = line.lower().strip(" .:")
+        if _PUBLICATION_BOUNDARY_HEADINGS.match(line):
+            break
+        if re.fullmatch(r"(?:international\s+)?journal(?:\s+(?:papers?|publications?))?\s*\(\s*\d+\s*\)", lower):
+            if current:
+                records.append((kind, " ".join(current)))
+                current = []
+            kind, saw_labelled_category = "journal", True
+            continue
+        if re.fullmatch(r"conference\s+(?:papers?|publications?)\s*\(\s*\d+\s*\)", lower):
+            if current:
+                records.append((kind, " ".join(current)))
+                current = []
+            kind, saw_labelled_category = "conference", True
+            continue
+        if re.match(r"^\d{1,3}[.)]\s+", line):
+            if current:
+                records.append((kind, " ".join(current)))
+            current = [line]
+        elif current:
+            current.append(line)
+    if current:
+        records.append((kind, " ".join(current)))
+    if not saw_labelled_category or not records:
+        return None
+
+    indexed_cues = ("scopus", "scie", "ssci", "ugc care", "aicte")
+    indexed = sum(
+        1 for record_kind, record in records
+        if record_kind == "journal"
+        and any(cue in record.lower() for cue in indexed_cues)
+        and not re.search(r"\bbook\s+chapter\b", record, re.I)
+    )
+    return {"total_publications": len(records), "total_indexed_publications": indexed}
 
 
 def _coerce_publication_indexed(value):
@@ -248,6 +337,41 @@ def _explicit_indexed_publication_count(text):
     return max(counts) if counts else 0
 
 
+def _explicit_publication_summary_counts(text):
+    """Read conservatively stated publication totals from a CV summary table.
+
+    This handles faculty CVs that state the journal, conference and book-chapter
+    totals before printing several pages of citations.  It never tries to infer
+    a count from journal names or individual citation formatting.
+    """
+    clean = re.sub(r"\s+", " ", str(text or ""))
+    lower = clean.lower()
+
+    def find_count(pattern):
+        match = re.search(pattern, lower, re.IGNORECASE)
+        return int(match.group(1)) if match else 0
+
+    journal_total = find_count(r"journal\s+(?:papers?|publications?)\s*(?:\(\s*total\s*\))?\s*(?:[:|\-]|\()?\s*(\d+)")
+    conference_total = find_count(r"conference\s+(?:papers?|publications?)\s*(?:[:|\-]|\()?\s*(\d+)")
+    book_chapter_total = find_count(r"book\s+chapters?\s*(?:[:|\-]|\()?\s*(\d+)")
+    category_total = journal_total + conference_total + book_chapter_total
+    explicitly_declared_total = find_count(
+        r"(?:list|number)\s+of\s+publications?\s*(?:[:=\-]|is)?\s*(\d+)"
+    )
+
+    indexed_journal = find_count(r"(\d+)\s+(?:internationally\s+)?indexed\s+journal\s+(?:papers?|publications?)")
+    if not indexed_journal:
+        # Example: "Journal Papers (Total) 26 8 SCIE, 10 Scopus, others UGC Care".
+        indexed_journal = find_count(
+            r"journal\s+papers?\s*(?:\(\s*total\s*\))?\s*[:|\-]?\s*(\d+)\s+\d+\s+scie.*?(?:scopus|ugc\s*care)"
+        )
+
+    return {
+        "total_publications": max(category_total, explicitly_declared_total),
+        "total_indexed_publications": indexed_journal,
+    }
+
+
 def reconcile_publication_counts(parsed_json, resume_text=""):
     """Make publication totals agree with per-publication entries.
 
@@ -264,6 +388,10 @@ def reconcile_publication_counts(parsed_json, resume_text=""):
     text_entries = _publication_entries_from_text(resume_text) if resume_text else None
     provider_entries = parsed_json.get("publication_entries")
     entries = text_entries if text_entries is not None else provider_entries
+    reported_total = to_int(parsed_json.get("total_publications"))
+    reported_indexed = to_int(parsed_json.get("total_indexed_publications"))
+    heuristic_total = reported_total
+    heuristic_indexed = reported_indexed
 
     if isinstance(entries, list):
         normalized_entries = []
@@ -273,31 +401,52 @@ def reconcile_publication_counts(parsed_json, resume_text=""):
             normalized = dict(entry)
             normalized["indexed"] = _coerce_publication_indexed(normalized.get("indexed"))
             normalized_entries.append(normalized)
-        parsed_json["total_publications"] = len(normalized_entries)
-        parsed_json["total_indexed_publications"] = sum(
+        heuristic_total = len(normalized_entries)
+        heuristic_indexed = sum(
             1 for entry in normalized_entries if entry["indexed"]
         )
     else:
-        parsed_json["total_publications"] = to_int(parsed_json.get("total_publications"))
-        parsed_json["total_indexed_publications"] = to_int(
-            parsed_json.get("total_indexed_publications")
-        )
+        heuristic_total = reported_total
+        heuristic_indexed = reported_indexed
 
     # Preserve explicit summary counts when a long CV's detailed records were
     # collapsed by the LLM. A post-Ph.D. indexed count is a subset of the
     # all-career indexed count, so it is also a safe lower bound when the
     # provider emitted an inconsistent aggregate.
     explicit_indexed = _explicit_indexed_publication_count(resume_text)
+    summary_counts = _explicit_publication_summary_counts(resume_text)
     post_phd_indexed = to_int(parsed_json.get("scopus_post_phd_publications"))
+    # If an explicit total disagrees with the locally split citation blocks,
+    # the blocks have crossed a section boundary.  Do not turn that parser
+    # artifact into an indexed-paper claim.
+    use_heuristic_indexed = not (
+        text_entries is not None and summary_counts["total_publications"] >= 2
+    )
     parsed_json["total_indexed_publications"] = max(
-        to_int(parsed_json.get("total_indexed_publications")),
+        reported_indexed,
+        heuristic_indexed if use_heuristic_indexed else 0,
         explicit_indexed,
+        summary_counts["total_indexed_publications"],
         post_phd_indexed,
     )
-    parsed_json["total_publications"] = max(
-        to_int(parsed_json.get("total_publications")),
-        explicit_indexed,
-    )
+    # A visible publication summary table is stronger evidence than a
+    # heuristic citation-list parser: lists frequently include "under review"
+    # items, repeated book chapters, or heading fragments.  Retain the parser
+    # only when the CV does not declare a meaningful summary total.
+    if summary_counts["total_publications"] >= 2:
+        parsed_json["total_publications"] = summary_counts["total_publications"]
+    elif explicit_indexed:
+        # The CV explicitly states only its Scopus/SCI total.  A local parser
+        # can split long numbered bibliography pages into spurious records, so
+        # the declared indexed total is the safe total lower bound here.
+        parsed_json["total_publications"] = max(reported_total, explicit_indexed)
+    else:
+        parsed_json["total_publications"] = max(
+            reported_total,
+            heuristic_total,
+            explicit_indexed,
+            summary_counts["total_publications"],
+        )
     # Publication entries can be hundreds of records long. They are local
     # reconciliation evidence, not report JSON, so never retain them here.
     parsed_json.pop("publication_entries", None)
@@ -317,6 +466,35 @@ def normalize_extracted_resume(parsed_json, resume_text):
         extras[key] = to_int(extras.get(key))
 
     reconcile_publication_counts(parsed_json, resume_text)
+
+    # Preserve every directly dated employer record.  This is especially
+    # important for multi-page faculty CVs where a single role has several
+    # bullet points and a compact LLM input can otherwise omit middle roles.
+    local_jobs = _local_employment_records(resume_text)
+    llm_jobs = [entry for entry in (parsed_json.get("experience_entries") or []) if isinstance(entry, dict)]
+    if local_jobs:
+        merged_jobs = []
+        seen_jobs = set()
+
+        def add_job(entry):
+            normalized = {key: entry.get(key, "") for key in ("designation", "organization", "type", "start", "end")}
+            key = tuple(str(normalized[field]).casefold() for field in ("designation", "start", "end"))
+            if key not in seen_jobs:
+                seen_jobs.add(key)
+                merged_jobs.append(normalized)
+
+        for entry in local_jobs:
+            add_job(entry)
+        for entry in llm_jobs:
+            add_job(entry)
+        parsed_json["experience_entries"] = merged_jobs
+
+        employers = []
+        for entry in merged_jobs:
+            employer = str(entry.get("organization") or "").strip()
+            if employer and employer != "Not Mentioned" and employer not in employers:
+                employers.append(employer)
+        parsed_json["previous_employers"] = employers
 
     phd = (parsed_json.get("qualification") or {}).get("phd") or {}
     phd_year = phd.get("completion_year") if str(phd.get("status", "")).lower() == "completed" else None
@@ -616,8 +794,8 @@ _PAGE_MARKER_RE = re.compile(r"^\s*(?:\[PAGE\s+\d+(?:\s*\|\s*OCR)?\]|---\s*PAGE\
 _EVIDENCE_SECTION_PATTERNS = (
     ("identity", re.compile(r"^(?:personal details?|contact(?: details?)?|profile|curriculum vitae|resume)\b", re.I)),
     ("education", re.compile(r"^(?:education(?:al)?|academic(?: qualifications?| background)?|qualifications?)\b", re.I)),
-    ("experience", re.compile(r"^(?:work |professional |teaching |academic |industrial |research )?(?:experience|employment|career history|work history)\b", re.I)),
-    ("publications", re.compile(r"^(?:(?:research|selected|list of) )?(?:publications?|research papers?|journal papers?)\b", re.I)),
+    ("experience", re.compile(r"^(?=.*\bexperience\b).*$", re.I)),
+    ("publications", re.compile(r"^(?:(?:research|selected|list of)\s*(?:&\s*)?)?(?:publications?|research papers?|journal papers?)\b|^research\s*&\s*publications?\b", re.I)),
     ("research", re.compile(r"^(?:research (?:interests?|areas?|profile|projects?)|areas of interest|speciali[sz]ation)\b", re.I)),
     ("patents_grants", re.compile(r"^(?:patents?|grants?(?: and funding)?|funded projects?|consultancy|sponsored research)\b", re.I)),
     ("supervision", re.compile(r"^(?:ph\.?d\.? (?:guidance|supervision|scholars?)|research supervision)\b", re.I)),
@@ -631,8 +809,19 @@ _EVIDENCE_SECTION_PATTERNS = (
 def _section_name_for_heading(line: str):
     """Return a known section name only for short, heading-like lines."""
     candidate = re.sub(r"\s+", " ", str(line or "")).strip(" :-–—\t")
-    if not candidate or len(candidate) > 100 or candidate.endswith("."):
+    if (
+        not candidate
+        or len(candidate) > 100
+        or candidate.endswith(".")
+        or candidate.startswith(("•", "▪", "●", "-", "*", "�"))
+    ):
         return None
+    # Combined headings are common in academic CVs.  Check publication first
+    # so "Research & Publications" cannot be classified as generic research.
+    if re.search(r"\bpublications?\b", candidate, re.I):
+        return "publications"
+    if re.search(r"\bexperience\b", candidate, re.I):
+        return "experience"
     for section_name, pattern in _EVIDENCE_SECTION_PATTERNS:
         if pattern.match(candidate):
             return section_name
@@ -657,6 +846,235 @@ def _split_resume_sections(resume_text: str):
     return {key: "\n".join(lines).strip() for key, lines in sections.items() if any(line.strip() for line in lines)}
 
 
+_MONTH_RANGE_RE = re.compile(
+    r"(?P<start>(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*(?:19|20)\d{2})"
+    r"\s*(?:[-–—]|\ufffd|to)\s*"
+    r"(?P<end>present|current|ongoing|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*(?:19|20)\d{2})",
+    re.IGNORECASE,
+)
+_NUMERIC_DATE_RANGE_RE = re.compile(
+    r"(?P<start>\d{1,2}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*(?:19|20)\d{2})"
+    r"\s*(?:[-–—]|\ufffd|to)\s*"
+    r"(?P<end>till\s+date|present|current|ongoing|\d{1,2}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*(?:19|20)\d{2})",
+    re.IGNORECASE,
+)
+_YEAR_MONTH_RANGE_RE = re.compile(
+    r"(?P<start>(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*(?:19|20)\d{2})"
+    r"\s*(?:[-–—]|\ufffd|to)\s*(?P<end>(?:19|20)\d{2}|present|current|ongoing)",
+    re.IGNORECASE,
+)
+_EMPLOYMENT_ROLE_RE = re.compile(
+    r"\b(?:professor|lecturer|dean|hod|head of department|faculty|research fellow|post[- ]?doctoral|scientist|engineer|project trainee|ph\.?d\.?)\b",
+    re.IGNORECASE,
+)
+_EMPLOYMENT_DESIGNATION_LINE_RE = re.compile(
+    r"^\s*(?:\d+(?:\s*[.)])?\s*)?(?:(?:sr\.?|senior)\s+)?(?:(?:assistant|associate|asst\.?|visiting|adjunct)\s+)?"
+    r"(?:prof(?:essor)?\.?|lecturer|(?:deputy\s+)?dean|hod\b|head of department|faculty|research fellow|"
+    r"post[- ]?doctoral(?: fellow)?|scientist|engineer|project trainee|full time phd|ph\.?d\.?)\b",
+    re.IGNORECASE,
+)
+_EMPLOYER_CUE_RE = re.compile(
+    r"\b(?:university|college|institute|institution|school|technology|technologies|"
+    r"engineering|hospital|laborator(?:y|ies)|centre|center|wipro|limited|ltd\.?|pvt\.?)\b",
+    re.IGNORECASE,
+)
+
+
+def _canonical_resume_date(value: str):
+    """Convert an explicit month/year to the JSON date format without guessing."""
+    value = re.sub(r"\s*([./-])\s*", r"\1", str(value or "").strip())
+    if value.lower() in {"present", "current", "ongoing", "till date"}:
+        return "Present"
+    numeric = re.fullmatch(r"(\d{1,2})[-/.](\d{1,2})[-/.]((?:19|20)\d{2})", value)
+    if numeric:
+        # Indian faculty CVs conventionally write numeric dates as DD-MM-YYYY.
+        return f"{numeric.group(3)}-{int(numeric.group(2)):02d}"
+    parsed = _parse_date(value, datetime.datetime.now())
+    return parsed.strftime("%Y-%m") if parsed else value
+
+
+def _find_employment_date_range(text: str):
+    """Return the first explicit start/end pair from a compact role window."""
+    compact = re.sub(r"\s+", " ", str(text or ""))
+    # PDF table extraction can split a numeric date at a line break, e.g.
+    # ``22-\n05-2023``.  The whitespace clean-up above makes that parseable.
+    for pattern in (_MONTH_RANGE_RE, _NUMERIC_DATE_RANGE_RE, _YEAR_MONTH_RANGE_RE):
+        match = pattern.search(compact)
+        if match:
+            return match.group("start"), match.group("end")
+    return None
+
+
+def _find_employment_date_ranges(text: str):
+    """Return every explicit date pair in reading order from an employment row."""
+    compact = re.sub(r"\s+", " ", str(text or ""))
+    matches = []
+    for pattern in (_MONTH_RANGE_RE, _NUMERIC_DATE_RANGE_RE, _YEAR_MONTH_RANGE_RE):
+        for match in pattern.finditer(compact):
+            matches.append((match.start(), match.group("start"), match.group("end")))
+    return [(start, end) for _, start, end in sorted(matches)]
+
+
+def _normalise_designation(line: str):
+    designation = re.sub(r"^\s*\d+\s*[.)]\s*", "", str(line or ""))
+    designation = re.split(r"\b(?:from|since)\b", designation, maxsplit=1, flags=re.IGNORECASE)[0]
+    for pattern in (_MONTH_RANGE_RE, _NUMERIC_DATE_RANGE_RE, _YEAR_MONTH_RANGE_RE):
+        match = pattern.search(designation)
+        if match:
+            designation = designation[:match.start()]
+            break
+    designation = re.sub(r"\s+", " ", designation).strip(" |:-–—\ufffd")
+    return designation
+
+
+def _organisation_from_employment_window(lines, designation_index: int):
+    """Recover a table-cell employer while ignoring dates, durations and labels."""
+    current_line = re.sub(r"\s+", " ", lines[designation_index]).strip()
+    for pattern in (_MONTH_RANGE_RE, _NUMERIC_DATE_RANGE_RE, _YEAR_MONTH_RANGE_RE):
+        match = pattern.search(current_line)
+        if match:
+            trailing = re.sub(r"\s+\d+\s+years?(?:\s+\d+\s+months?)?\s*$", "", current_line[match.end():], flags=re.I)
+            trailing = trailing.strip(" ,;|-")
+            if _EMPLOYER_CUE_RE.search(trailing):
+                return re.sub(r"\s+", " ", trailing).strip(" ,;|")
+    candidates = []
+    for offset, raw_line in enumerate(lines[designation_index + 1:designation_index + 9], start=1):
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line or _PAGE_MARKER_RE.match(line):
+            continue
+        if re.fullmatch(r"\d+\s*\|?\s*p\s*a\s*g\s*e", line, re.I):
+            continue
+        if offset > 1 and _EMPLOYMENT_DESIGNATION_LINE_RE.match(line):
+            break
+        if re.match(r"^(?:roles? and responsibilities|designation|employer|from|to|total|no\.?|experience)\b", line, re.I):
+            continue
+        # A table cell can split a date range across lines.  Those fragments
+        # are not employer names (for example, "05-2023 to current").
+        if re.search(r"(?:\d{1,2}[-/.]){0,2}(?:19|20)\d{2}|\b(?:19|20)\d{2}\s+to\b|\bto\s+\d{1,2}[-/.]", line, re.I):
+            continue
+        if _find_employment_date_range(line) or re.fullmatch(r"(?:current|\d+\s+years?(?:\s+\d+\s+months?)?|\d+\s+months?).*", line, re.I):
+            continue
+        candidates.append(line)
+        if _EMPLOYER_CUE_RE.search(line):
+            # A wrapped employer may start on the preceding line, for example
+            # "Savitribai Phule Women's" + "Engineering College".
+            if len(candidates) > 1:
+                candidates = candidates[-2:]
+            # A narrow table column often wraps the institute name across the
+            # next one or two lines.  Retain only those continuations, not a
+            # whole responsibility list.
+            for continuation in lines[designation_index + offset + 1:designation_index + offset + 3]:
+                continuation = re.sub(r"\s+", " ", continuation).strip()
+                if (
+                    not continuation
+                    or _PAGE_MARKER_RE.match(continuation)
+                    or continuation.startswith(("•", "▪", "●", "-", "*", "�"))
+                    or _EMPLOYMENT_DESIGNATION_LINE_RE.match(continuation)
+                    or _find_employment_date_range(continuation)
+                    or re.match(r"^(?:roles? and responsibilities|current|\d+\s+(?:years?|months?))\b", continuation, re.I)
+                ):
+                    break
+                candidates.append(continuation)
+            break
+    return re.sub(r"\s+", " ", " ".join(candidates)).strip(" ,;|") if any(
+        _EMPLOYER_CUE_RE.search(candidate) for candidate in candidates
+    ) else ""
+
+
+def _local_employment_records(resume_text: str):
+    """Extract one compact factual record per dated employment entry.
+
+    Bullet points frequently dominate long academic CVs.  The role, institute,
+    and dates are sufficient for the extraction model and preserve every
+    employer without spending tokens on repeated duty descriptions.
+    """
+    lines = [re.sub(r"\s+", " ", line).strip() for line in str(resume_text or "").splitlines()]
+    records = []
+    for index, line in enumerate(lines):
+        if not _EMPLOYMENT_DESIGNATION_LINE_RE.match(line):
+            continue
+        window_lines = [line]
+        for next_line in lines[index + 1:index + 9]:
+            if _EMPLOYMENT_DESIGNATION_LINE_RE.match(next_line):
+                break
+            if next_line and not _PAGE_MARKER_RE.match(next_line):
+                window_lines.append(next_line)
+        window = " ".join(window_lines)
+        date_ranges = _find_employment_date_ranges(window)
+        if not date_ranges:
+            continue
+        date_range = date_ranges[0]
+        # A table can list consecutive contracts for the same designation in
+        # one row.  Treat that as one employment record only when each gap is
+        # at most about three months; otherwise retain the first explicit row.
+        if len(date_ranges) > 1:
+            parsed_ranges = [
+                (_parse_date(start, datetime.datetime.now()), _parse_date(end, datetime.datetime.now()))
+                for start, end in date_ranges
+            ]
+            if all(start and end for start, end in parsed_ranges) and all(
+                (parsed_ranges[position + 1][0] - parsed_ranges[position][1]).days <= 100
+                for position in range(len(parsed_ranges) - 1)
+            ):
+                date_range = (date_ranges[0][0], date_ranges[-1][1])
+        designation = _normalise_designation(line)
+        if not designation:
+            continue
+        organization = _organisation_from_employment_window(lines, index)
+        highlights = []
+        for next_line in lines[index + 1:index + 7]:
+            if _EMPLOYMENT_DESIGNATION_LINE_RE.match(next_line):
+                break
+            if not next_line or _PAGE_MARKER_RE.match(next_line):
+                continue
+            if next_line.startswith(("•", "▪", "●", "-", "*", "�")):
+                if len(highlights) < 1:
+                    highlights.append(next_line.lstrip("•▪●-* �").strip())
+                continue
+        lowered = designation.lower()
+        entry_type = "Research" if any(term in lowered for term in ("research fellow", "post-doctoral", "postdoctoral", "scientist", "phd")) else (
+            "Industry" if any(term in lowered for term in ("engineer", "trainee")) else "Teaching"
+        )
+        records.append({
+            "designation": designation,
+            "organization": organization or "Not Mentioned",
+            "type": entry_type,
+            "start": _canonical_resume_date(date_range[0]),
+            "end": _canonical_resume_date(date_range[1]),
+            "highlight": highlights[0] if highlights else "",
+        })
+
+    unique_records = []
+    seen = set()
+    for record in records:
+        key = tuple(record[field].casefold() for field in ("designation", "organization", "start", "end"))
+        if key not in seen:
+            seen.add(key)
+            unique_records.append(record)
+    return unique_records
+
+
+def _employment_evidence_digest(resume_text: str, fallback_section: str):
+    records = _local_employment_records(resume_text)
+    if not records:
+        return _compact_evidence(fallback_section, 11_000)
+    lines = [
+        "LOCAL EMPLOYMENT RECORDS (copy every record into experience_entries; dates and employer names come from the complete resume):"
+    ]
+    for number, record in enumerate(records, start=1):
+        line = (
+            f"{number}. designation: {record['designation']} | organization: {record['organization']} | "
+            f"type: {record['type']} | start: {record['start']} | end: {record['end']}"
+        )
+        if record["highlight"]:
+            line += f" | one stated responsibility: {record['highlight'][:220]}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def _compact_evidence(text: str, limit: int):
     """Keep both ends of an oversized section so recent and older roles survive."""
     text = str(text or "").strip()
@@ -676,6 +1094,7 @@ def _publication_evidence_digest(resume_text: str, publication_section: str):
     entries = _publication_entries_from_text(resume_text) or []
     indexed = sum(1 for entry in entries if entry.get("indexed"))
     explicit_indexed = _explicit_indexed_publication_count(resume_text)
+    summary_counts = _explicit_publication_summary_counts(resume_text)
     sample_records = []
     for entry in entries:
         record = re.sub(r"\s+", " ", str(entry.get("title") or "")).strip()
@@ -692,6 +1111,8 @@ def _publication_evidence_digest(resume_text: str, publication_section: str):
         f"- publication records detected: {len(entries)}",
         f"- indexed journal records detected: {indexed}",
         f"- explicitly declared indexed-publication count: {explicit_indexed or 'not stated'}",
+        f"- explicit publication summary total: {summary_counts['total_publications'] or 'not stated'}",
+        f"- explicit indexed journal summary: {summary_counts['total_indexed_publications'] or 'not stated'}",
     ]
     if sample_records:
         digest.append("PUBLICATION RECORD DIGEST (for research-area and post-Ph.D. interpretation only):")
@@ -734,6 +1155,8 @@ def build_long_resume_evidence_pack(resume_text: str, max_chars: int = 26_000) -
         section_text = sections.get(key, "")
         if not section_text or remaining <= 0:
             continue
+        if key == "experience":
+            section_text = _employment_evidence_digest(resume_text, section_text)
         block = f"[{label}]\n{_compact_evidence(section_text, section_limit)}"
         if len(block) > remaining:
             block = f"[{label}]\n{_compact_evidence(section_text, max(500, remaining - len(label) - 4))}"

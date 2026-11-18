@@ -16,6 +16,7 @@ if str(SERVER_ROOT) not in sys.path:
 from services.resume_extraction import (  # noqa: E402
     _declared_experience,
     _explicit_indexed_publication_count,
+    _local_employment_records,
     _publication_entries_from_text,
     build_long_resume_evidence_pack,
     extract_text_preserving_layout,
@@ -32,6 +33,9 @@ RESUMES = {
     "vidhi": Path(r"C:\Resumes\2. Corporate - Industry Professional\VidhiRaghvani_Academic_CV_2pg.pdf"),
     "shlok": Path(r"C:\Resumes\1. Fresher - College Passout\Shlok_Tiwari_Assistant Professor_2pg.pdf"),
     "aman": Path(r"C:\Resumes\1. Fresher - College Passout\AmanSagarCV26++_2pg.pdf"),
+    "chandrashekhar": Path(r"C:\Resumes\3. Professor - Academic\Dr. Chandrashekhar_CV_CSE_Ad-1_9pg.pdf"),
+    "ranjana": Path(r"C:\Resumes\3. Professor - Academic\Ranjana Kale_10pg.pdf"),
+    "anup": Path(r"C:\Resumes\3. Professor - Academic\1 AnupkumarBongale_CV_15pg.pdf"),
 }
 
 
@@ -132,6 +136,61 @@ def test_large_cv_explicit_scopus_count_overrides_collapsed_entry_array():
     )
     assert result["total_indexed_publications"] == 76
     assert result["total_publications"] == 76
+
+
+def test_long_academic_cv_benchmarks_preserve_all_employers_and_declared_counts():
+    """Guard against the exact long-CV losses fixed in the evidence pack."""
+    expected = {
+        "chandrashekhar": {
+            "jobs": 6,
+            "employers": {
+                "DY Patil International University",
+                "Sir Padampat Singhania University",
+                "MIT ADT University",
+                "Amity University",
+                "KL University",
+                "Avdoot Diploma College",
+            },
+            "counts": (50, 26),
+        },
+        "ranjana": {
+            "jobs": 7,
+            "employers": {
+                "MIT Art, Design and Technology University",
+                "Maharashtra Institute of Technology",
+                "Marathwada Institute of Technology",
+                "Savitribai Phule Women",
+                "Government Engineering College",
+                "Shivaji College",
+                "Dr. B.A.M. University",
+            },
+            "counts": (33, 0),
+        },
+        "anup": {
+            "jobs": 7,
+            "employers": {
+                "Symbiosis Institute of Technology",
+                "Manipal Institute of Technology",
+                "D.Y. Patil College of Engineering",
+                "Wipro Technologies",
+            },
+            "counts": (76, 76),
+        },
+    }
+    for key, expectation in expected.items():
+        text = _text(key)
+        jobs = _local_employment_records(text)
+        assert len(jobs) == expectation["jobs"], key
+        employers = "\n".join(job["organization"] for job in jobs)
+        assert all(name in employers for name in expectation["employers"]), key
+
+        result = normalize_extracted_resume(_empty_provider_result(), text)
+        assert (result["total_publications"], result["total_indexed_publications"]) == expectation["counts"], key
+        assert len(result["experience_entries"]) == expectation["jobs"], key
+
+        pack = build_long_resume_evidence_pack(text)
+        assert "LOCAL EMPLOYMENT RECORDS" in pack, key
+        assert all(name in pack for name in expectation["employers"]), key
 
 
 def test_large_resume_pipeline_keeps_original_text_for_final_normalization(monkeypatch):
